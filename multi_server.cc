@@ -14,6 +14,7 @@
 #define BUFSIZE 1024
 #define MAX_CLIENT 64
 #define NAME_SIZE 32
+#define ADMIN_PASSWORD "admin1234"
 
 /*
  * AI를 활용한 채팅 프로그램 설계와 구현
@@ -24,13 +25,13 @@
  * - 각 클라이언트는 처음 접속 시 닉네임을 등록하고, 이후 채팅 메시지나 명령어를 보낸다.
  * - 일반 메시지는 "[닉네임] 메시지" 형태로 다른 모든 사용자에게 전달한다.
  * - 추가 기능으로 입장/퇴장 알림, 사용법 확인(/help), 접속자 목록(/list), 귓속말(/w 닉네임 메시지),
- *   접속 시간(/time), 채팅방 공지(/notice 메시지), 닉네임 변경(/nick 새닉네임), 이모티콘 변환,
- *   잘못된 명령어 안내, 종료(/quit)를 구현했다.
+ *   접속 시간(/time), 관리자 인증(/admin 비밀번호), 관리자 전용 공지(/notice 메시지),
+ *   닉네임 변경(/nick 새닉네임), 이모티콘 변환, 잘못된 명령어 안내, 종료(/quit)를 구현했다.
  *
  * 설계 의도:
  * - 기존 서버의 핵심 조건인 "클라이언트마다 스레드 하나를 배정하는 multi thread 방식"을 유지했다.
  * - 사용자가 실제 채팅 프로그램처럼 느낄 수 있도록 닉네임, 입장/퇴장 알림, 귓속말, 접속자 목록,
- *   접속 시간 표시, 공지, 닉네임 변경, 이모티콘 기능을 추가했다.
+ *   접속 시간 표시, 관리자 권한, 공지, 닉네임 변경, 이모티콘 기능을 추가했다.
  * - 여러 스레드가 동시에 클라이언트 목록을 읽고 수정하므로 mutex로 공유 데이터를 보호한다.
  * - TCP는 데이터가 메시지 단위가 아니라 바이트 흐름으로 전달되므로, 서버에서 줄바꿈('\n') 기준으로 메시지를 나누어 처리한다.
  */
@@ -43,6 +44,7 @@ struct ClientInfo {
     int sock;
     char nickname[NAME_SIZE];
     time_t connected_at;
+    bool is_admin;
 };
 
 /*
@@ -164,16 +166,21 @@ void send_nickname_rule(int clnt_sock)
  * /help 명령과 입장 안내에서 함께 사용하는 도움말 메시지이다.
  * 안내 내용을 한 함수로 모아두면 명령어가 추가되어도 한 곳만 수정하면 된다.
  */
-std::string make_help_message()
+std::string make_help_message(bool is_admin)
 {
-    return
+    std::string help =
         "[서버] 사용 가능한 명령어\n"
         "  /help              (사용법 확인)\n"
         "  /list              (접속자 목록)\n"
         "  /time              (접속 시간)\n"
         "  /nick 새닉네임     (닉네임 변경, 공백 없이 31자 이내)\n"
-        "  /notice 메시지     (공지)\n"
-        "  /w 닉네임 메시지   (귓속말)\n"
+        "  /w 닉네임 메시지   (귓속말)\n";
+
+    if (is_admin) {
+        help += "  /notice 메시지     (공지)\n";
+    }
+
+    help +=
         "  /quit              (종료)\n"
         "[서버] 이모티콘 사용법\n"
         "  :)       -> [웃음]\n"
@@ -181,11 +188,15 @@ std::string make_help_message()
         "  <3       -> [하트]\n"
         "  :thumb:  -> [최고]\n"
         "  :ok:     -> [좋아요]\n";
+
+    return help;
 }
+
+bool is_admin_client(int clnt_sock);
 
 void send_help_message(int clnt_sock)
 {
-    send_to_sock(clnt_sock, make_help_message());
+    send_to_sock(clnt_sock, make_help_message(is_admin_client(clnt_sock)));
 }
 
 /* 퇴장 처리처럼 소켓 번호를 기준으로 사용자를 찾아야 할 때 사용한다. */
@@ -248,6 +259,9 @@ void send_user_list(int clnt_sock)
                 list_msg += ", ";
             }
             list_msg += clients[i].nickname;
+            if (clients[i].is_admin) {
+                list_msg += " (관리자)";
+            }
             if (clients[i].sock == clnt_sock) {
                 list_msg += " (나)";
             }
@@ -296,10 +310,102 @@ void send_connection_time(int clnt_sock)
 }
 
 /*
+ * 현재 소켓이 관리자 권한을 가지고 있는지 확인한다.
+ * 일반 사용자와 관리자의 차이는 /notice 사용 가능 여부 하나로만 제한했다.
+ */
+bool is_admin_client(int clnt_sock)
+{
+    bool result = false;
+
+    pthread_mutex_lock(&clients_mutex);
+
+    int idx = find_client_index_by_sock(clnt_sock);
+    if (idx != -1) {
+        result = clients[idx].is_admin;
+    }
+
+    pthread_mutex_unlock(&clients_mutex);
+    return result;
+}
+
+bool has_admin_client()
+{
+    bool result = false;
+
+    pthread_mutex_lock(&clients_mutex);
+
+    for (size_t i = 0; i < clients.size(); i++) {
+        if (clients[i].is_admin) {
+            result = true;
+            break;
+        }
+    }
+
+    pthread_mutex_unlock(&clients_mutex);
+    return result;
+}
+
+/*
+ * /admin 비밀번호 명령 처리 함수이다.
+ * 닉네임이 아니라 비밀번호 인증으로 관리자 권한을 얻도록 하여, 특정 이름에 권한이 묶이지 않게 했다.
+ */
+void grant_admin_role(int clnt_sock, const char *nickname, const std::string &line)
+{
+    const size_t command_len = strlen("/admin ");
+    std::string password;
+
+    if (line.size() >= command_len) {
+        password = line.substr(command_len);
+    }
+
+    if (password.empty()) {
+        send_to_sock(clnt_sock, "[서버] 관리자 인증 형식: /admin 비밀번호\n");
+        return;
+    }
+
+    if (password != ADMIN_PASSWORD) {
+        send_to_sock(clnt_sock, "[서버] 관리자 비밀번호가 틀렸습니다.\n");
+        return;
+    }
+
+    pthread_mutex_lock(&clients_mutex);
+
+    int my_idx = find_client_index_by_sock(clnt_sock);
+    if (my_idx == -1) {
+        pthread_mutex_unlock(&clients_mutex);
+        send_to_sock(clnt_sock, "[서버] 관리자 권한 부여 중 사용자 정보를 찾을 수 없습니다.\n");
+        return;
+    }
+
+    if (clients[my_idx].is_admin) {
+        pthread_mutex_unlock(&clients_mutex);
+        send_to_sock(clnt_sock, "[서버] 이미 관리자입니다.\n");
+        return;
+    }
+
+    for (size_t i = 0; i < clients.size(); i++) {
+        if (clients[i].is_admin) {
+            pthread_mutex_unlock(&clients_mutex);
+            send_to_sock(clnt_sock, "[서버] 이미 다른 관리자가 있습니다.\n");
+            return;
+        }
+    }
+
+    clients[my_idx].is_admin = true;
+    pthread_mutex_unlock(&clients_mutex);
+
+    std::string admin_msg = "[서버] ";
+    admin_msg += nickname;
+    admin_msg += "님이 관리자가 되었습니다.\n";
+    broadcast_message(admin_msg, -1);
+}
+
+/*
  * /notice 메시지 명령 처리 함수이다.
  * 중요한 내용을 일반 채팅과 구분해 전체 사용자에게 전달하기 위한 확장 기능이다.
+ * 공지는 채팅방 전체에 영향을 주므로 /admin 비밀번호로 인증한 관리자만 사용할 수 있다.
  */
-void send_notice_message(int clnt_sock, const char *sender, const std::string &line)
+void send_notice_message(int clnt_sock, const std::string &line)
 {
     const size_t command_len = strlen("/notice ");
     std::string notice_text;
@@ -313,11 +419,14 @@ void send_notice_message(int clnt_sock, const char *sender, const std::string &l
         return;
     }
 
+    if (!is_admin_client(clnt_sock)) {
+        send_to_sock(clnt_sock, "[서버] 관리자가 아닙니다.\n");
+        return;
+    }
+
     notice_text = apply_emoticons(notice_text);
 
     std::string notice_msg = "[공지] ";
-    notice_msg += sender;
-    notice_msg += ": ";
     notice_msg += notice_text;
     notice_msg += "\n";
 
@@ -435,13 +544,14 @@ void send_private_message(int clnt_sock, const char *sender, char *msg)
  * 클라이언트 연결이 끊기면 전역 접속자 목록에서 제거한다.
  * 제거한 닉네임을 호출자에게 돌려주어 퇴장 알림 메시지에 사용할 수 있게 했다.
  */
-void remove_client(int clnt_sock, char *nickname)
+void remove_client(int clnt_sock, char *nickname, bool *was_admin)
 {
     pthread_mutex_lock(&clients_mutex);
 
     int idx = find_client_index_by_sock(clnt_sock);
     if (idx != -1) {
         strcpy(nickname, clients[idx].nickname);
+        *was_admin = clients[idx].is_admin;
         clients.erase(clients.begin() + idx);
     }
 
@@ -507,6 +617,7 @@ void *handle_clnt(void *arg)
         strncpy(new_client.nickname, nickname, NAME_SIZE - 1);
         new_client.nickname[NAME_SIZE - 1] = '\0';
         new_client.connected_at = time(NULL);
+        new_client.is_admin = false;
         clients.push_back(new_client);
         current_user_count = (int)clients.size();
 
@@ -570,13 +681,18 @@ void *handle_clnt(void *arg)
                 continue;
             }
 
+            if (line == "/admin" || line.find("/admin ") == 0) {
+                grant_admin_role(clnt_sock, nickname, line);
+                continue;
+            }
+
             if (line == "/nick" || line.find("/nick ") == 0) {
                 change_nickname(clnt_sock, nickname, line);
                 continue;
             }
 
             if (line == "/notice" || line.find("/notice ") == 0) {
-                send_notice_message(clnt_sock, nickname, line);
+                send_notice_message(clnt_sock, line);
                 continue;
             }
 
@@ -609,13 +725,18 @@ void *handle_clnt(void *arg)
 disconnect_client:
     /* read() 실패, 연결 종료, /quit 모두 같은 퇴장 처리 흐름을 사용한다. */
     char removed_name[NAME_SIZE] = {0};
-    remove_client(clnt_sock, removed_name);
+    bool removed_admin = false;
+    remove_client(clnt_sock, removed_name, &removed_admin);
 
     if (strlen(removed_name) > 0) {
         std::string leave_msg = "[서버] ";
         leave_msg += removed_name;
         leave_msg += "님이 퇴장했습니다.\n";
         broadcast_message(leave_msg, clnt_sock);
+
+        if (removed_admin) {
+            broadcast_message("[서버] 관리자가 퇴장했습니다.\n", clnt_sock);
+        }
     }
 
     close(clnt_sock);
